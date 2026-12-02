@@ -16,6 +16,7 @@ Point it at a source Tidal playlist and it classifies each track with an LLM, th
 - Runs on a schedule
 - Offline `status` command: processed / queued / hi-res counts from saved state, no Tidal or Gemini calls (`--json` for scripts)
 - Offline `config` command: effective settings (config.yaml + defaults, defaults marked) and example playlist names; never prints secrets
+- Offline `links` command: every organizer-managed playlist with its Tidal web link, optional name filter (`links rock`, `--json`)
 
 ## Tech Stack
 
@@ -32,6 +33,8 @@ python3 organizer.py
 python3 organizer.py status          # or: status --json
 # effective config (file + defaults) and example playlist names (no network, no login)
 python3 organizer.py config          # or: config --json
+# managed playlists with Tidal links, optionally filtered (no network, no login)
+python3 organizer.py links rock      # or: links --json
 # in the container:
 docker compose run --rm music-organizer python organizer.py status
 ```
