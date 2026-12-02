@@ -17,6 +17,9 @@ Point it at a source Tidal playlist and it classifies each track with an LLM, th
 - Offline `status` command: processed / queued / hi-res counts from saved state, no Tidal or Gemini calls (`--json` for scripts)
 - Offline `config` command: effective settings (config.yaml + defaults, defaults marked) and example playlist names; never prints secrets
 - Offline `links` command: every organizer-managed playlist with its Tidal web link, optional name filter (`links rock`, `--json`)
+- **Evidence-based classification:** tidalapi has no genre field, so each track is sent to the LLM with Tidal's artist bio, album review, similar artists, year, BPM and version tags (cached in `data/meta_cache.json`), plus how that artist's other tracks were already filed (`artist_profile` in state)
+- **Stable names:** a canonical genre list + closed activity vocabulary (`genres`, `activities`, `aliases` in config), case/punctuation-insensitive reuse of existing playlists (no `Hip-Hop` vs `Hip Hop` duplicates), sub==genre collapsed
+- Offline `taxonomy` command: vocabulary in use plus near-duplicate / overlapping names (`taxonomy --json`)
 
 ## Tech Stack
 

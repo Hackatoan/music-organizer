@@ -14,6 +14,7 @@ Subcommands:
     python organizer.py status [--json] # offline summary of saved state (no Tidal/Gemini calls)
     python organizer.py config [--json] # offline: effective config (file + defaults), example names
     python organizer.py links [filter] [--json]  # offline: managed playlists + Tidal URLs
+    python organizer.py taxonomy [--json]  # offline: genres/subgenres/activities in use + near-duplicate names
 """
 import json
 import os
@@ -32,6 +33,7 @@ import yaml
 DATA = Path(os.environ.get("DATA_DIR", "./data"))
 SESSION_FILE = DATA / "session.json"
 STATE_FILE = DATA / "state.json"
+META_FILE = DATA / "meta_cache.json"   # artist bio / album review / similar-artist cache
 CONFIG_FILE = Path(os.environ.get("CONFIG_FILE", "./config.yaml"))
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 
@@ -74,6 +76,11 @@ def load_config():
     cfg.setdefault("max_activities", 3)
     cfg.setdefault("fallback_playlist", "Unsorted")
     cfg.setdefault("hires_playlist", "Hi-Res")   # "" disables the hi-res mirror playlist
+    cfg.setdefault("enrich", True)               # feed Tidal artist/album/track metadata to the LLM
+    cfg.setdefault("artist_hints", True)         # tell the LLM how this artist's other tracks were filed
+    cfg.setdefault("genres", list(DEFAULT_GENRES))          # canonical top-level genres (advisory)
+    cfg.setdefault("activities", list(DEFAULT_ACTIVITIES))  # closed activity vocabulary (strict)
+    cfg.setdefault("aliases", {})                # extra {"alt spelling": "Canonical Name"}
     cfg.setdefault("naming", {})
     cfg["naming"].setdefault("genre", "Genre · {name}")
     cfg["naming"].setdefault("subgenre", "Sub · {name}")
@@ -98,6 +105,8 @@ def load_state():
     s.setdefault("playlists", {})    # name -> playlist_id
     s.setdefault("classified", {})   # track_id(str) -> [playlist names]  (cache)
     s.setdefault("initialized", False)
+    s.setdefault("artist_profile", {})  # artist(lower) -> {genre, sub} last filing, for consistency hints
+    s.setdefault("track_class", {})     # track_id -> {genre, sub, act} (audit trail of what was decided)
     s.setdefault("hires_done", [])   # track ids already mirrored into the hi-res playlist
     s["_processed_set"] = set(s["processed"])
     return s
@@ -269,33 +278,115 @@ def bulk_add(session, pid, track_ids, cfg, known_empty=False):
 
 # ----------------------------- gemini classify -----------------------------
 
+DEFAULT_GENRES = [
+    "Pop", "Rock", "Alternative", "Indie Rock", "Indie Pop", "Hip Hop", "R&B", "Soul",
+    "Electronic", "Dance", "Jazz", "Blues", "Classical", "Country", "Folk", "Reggae",
+    "Latin", "Metal", "Punk", "Funk", "Soundtrack", "Ambient", "Lo-Fi", "Gospel", "World",
+]
+DEFAULT_ACTIVITIES = [
+    "Workout", "Focus", "Chill", "Party", "Drive", "Sleep", "Study", "Gaming", "Running",
+]
+# Spelling variants folded onto one canonical name (keys compared via canon_key).
+BUILTIN_ALIASES = {
+    "hiphop": "Hip Hop", "rap": "Hip Hop", "hip hop rap": "Hip Hop", "rnb": "R&B",
+    "rhythm and blues": "R&B", "randb": "R&B", "electronica": "Electronic",
+    "edm": "Electronic", "electronic dance": "Electronic", "alt rock": "Alternative",
+    "alternative rock": "Alternative", "indie": "Indie Rock", "lofi": "Lo-Fi",
+    "soundtracks": "Soundtrack", "ost": "Soundtrack", "score": "Soundtrack",
+    "films": "Soundtrack", "work out": "Workout", "exercise": "Workout", "gym": "Workout",
+    "relax": "Chill", "relaxing": "Chill", "studying": "Study", "concentration": "Focus",
+    "driving": "Drive", "road trip": "Drive", "sleeping": "Sleep", "gamer": "Gaming",
+}
+
 CLASSIFY_INSTRUCTIONS = (
-    "You are a music librarian. For each track, assign a primary genre, a more "
-    "specific subgenre, and 0-{maxact} 'activity' moods it fits (e.g. Workout, "
-    "Focus, Chill, Party, Drive, Sleep, Study, Gaming, Running). Use canonical, "
-    "Title Case names. Prefer reusing a name from EXISTING_PLAYLISTS when it "
-    "genuinely fits, to avoid near-duplicate buckets. If you genuinely cannot "
-    "identify the track (obscure, a personal/user upload, no reliable info), set "
-    'genre and subgenre to "Unknown" and activities to []. Otherwise give your '
-    "best guess rather than Unknown."
+    "You are a music librarian filing tracks into a stable, consistent library. For each "
+    "track assign ONE primary genre, ONE more specific subgenre, and 0-{maxact} "
+    "'activity' moods.\n"
+    "EVIDENCE: each track has JSON metadata fetched from Tidal. Prefer it over memory: "
+    "'artist_bio' and 'album_review' (editorial text, usually name genres), "
+    "'similar_artists', release 'year', 'bpm', 'version' (live/remix/acoustic), 'explicit'. "
+    "'prior_filing' shows how this artist's other tracks were already filed - stay "
+    "consistent with it unless this track clearly differs (e.g. a rap feature on a pop act).\n"
+    "RULES:\n"
+    "- genre: pick from GENRES. Only invent a new genre if none fits; never a synonym of one in the list.\n"
+    "- subgenre: a narrower style. Reuse an entry from SUBGENRES_IN_USE when it fits; "
+    "never repeat the genre as the subgenre. Title Case.\n"
+    "- activities: ONLY values from ACTIVITIES (empty list is fine). Judge by tempo/energy.\n"
+    "- Prefer reusing existing names over near-duplicates.\n"
+    "- If you truly cannot identify the track (obscure/user upload, no evidence), set genre "
+    'and subgenre to "Unknown" and activities to []. Otherwise give your best guess.'
 )
 
 # genre values that mean "could not classify" -> route to the fallback playlist
 UNKNOWN_GENRES = {"", "unknown", "unclassified", "n/a", "na", "none", "other"}
 
 
-def gemini_classify(cfg, tracks, existing_names):
-    """tracks: list of dicts {index, artist, title, album}. Returns list aligned
-    with 'index' of {genre, subgenre, activities}."""
+def canon_key(name):
+    """Case/punctuation-insensitive identity: 'Hip-Hop', 'hip hop', 'HIP HOP' collapse to
+    the same key; '&' counts as 'and' so 'R&B' and 'R and B' agree."""
+    n = (name or "").lower().replace("&", " and ")
+    return re.sub(r"[^a-z0-9]+", "", n)
+
+
+def _name_parts(cfg, kind):
+    pre, _, suf = cfg["naming"][kind].partition("{name}")
+    return pre, suf
+
+
+def parse_playlist_name(cfg, name):
+    """'Sub · Trip Hop' -> ('subgenre', 'Trip Hop'); None for names we don't manage."""
+    for kind in ("genre", "subgenre", "activity"):
+        pre, suf = _name_parts(cfg, kind)
+        if name.startswith(pre) and name.endswith(suf) and len(name) > len(pre) + len(suf):
+            return kind, name[len(pre):len(name) - len(suf)]
+    return None
+
+
+def build_taxonomy(cfg, names):
+    """Group existing playlist names into the vocabulary the classifier must reuse."""
+    tax = {"genre": {}, "subgenre": {}, "activity": {}}
+    for n in names:
+        parsed = parse_playlist_name(cfg, n)
+        if parsed:
+            tax[parsed[0]][canon_key(parsed[1])] = parsed[1]
+    # seed vocab so brand-new libraries start consistent; existing spelling wins
+    for g in cfg["genres"]:
+        tax["genre"].setdefault(canon_key(g), g)
+    for a in cfg["activities"]:
+        tax["activity"].setdefault(canon_key(a), a)
+    return tax
+
+
+def canonical(cfg, kind, name, tax):
+    """Map a model-supplied name onto the existing/canonical spelling (or Title-case it)."""
+    name = (name or "").strip()
+    if not name:
+        return ""
+    aliases = {canon_key(k): v for k, v in {**BUILTIN_ALIASES, **cfg.get("aliases", {})}.items()}
+    key = canon_key(name)
+    if kind != "subgenre":              # subgenres are legitimately narrower than aliases
+        key = canon_key(aliases.get(key, name))
+    known = (tax or {}).get(kind, {})
+    if key in known:
+        return known[key]
+    return name if any(c.isupper() for c in name) else name.title()
+
+
+def gemini_classify(cfg, tracks, tax):
+    """tracks: list of dicts {index, artist, title, album, ...rich Tidal metadata}.
+    tax: build_taxonomy() result. Returns {index: {genre, subgenre, activities}}."""
     model = cfg["gemini_model"]
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     instr = CLASSIFY_INSTRUCTIONS.format(maxact=cfg["max_activities"])
     # JSON-encode track metadata to prevent prompt injection via malicious track titles/artists
-    lines = [f'{t["index"]}. {json.dumps({"title": t["title"], "artist": t["artist"], "album": t["album"]})}'
+    lines = [f'{t["index"]}. ' + json.dumps({k: v for k, v in t.items()
+                                             if k != "index" and v not in (None, "", [], False)},
+                                            ensure_ascii=False)
              for t in tracks]
-    existing = "\n".join(sorted(existing_names)) or "(none yet)"
     prompt = (
-        f"{instr}\n\nEXISTING_PLAYLISTS:\n{existing}\n\n"
+        f"{instr}\n\nGENRES: {', '.join(sorted(tax['genre'].values())) or '(none)'}\n"
+        f"SUBGENRES_IN_USE: {', '.join(sorted(tax['subgenre'].values())) or '(none yet)'}\n"
+        f"ACTIVITIES: {', '.join(sorted(tax['activity'].values())) or '(none)'}\n\n"
         f"TRACKS:\n" + "\n".join(lines) +
         "\n\nReturn one object per track, echoing its 'index'."
     )
@@ -354,15 +445,118 @@ def track_meta(t):
     return {"artist": artist or "Unknown", "title": t.name, "album": album}
 
 
-def targets_for(cfg, cls):
+_TAG_RE = re.compile(r"\[/?wimpLink[^\]]*\]|\[/?[a-z]+\]", re.I)
+
+
+def clean_text(text, limit):
+    """Strip Tidal's [wimpLink ...] markup, collapse whitespace, cap length at a word."""
+    t = re.sub(r"\s+", " ", _TAG_RE.sub("", text or "")).strip()
+    if len(t) <= limit:
+        return t
+    return t[:limit].rsplit(" ", 1)[0] + "…"
+
+
+def _cached(cache, bucket, key, fetch):
+    """Per-artist/album lookups are memoised in data/meta_cache.json (failures cached
+    as empty so a 404 isn't retried every pass)."""
+    b = cache.setdefault(bucket, {})
+    k = str(key)
+    if k not in b:
+        try:
+            b[k] = fetch()
+        except Exception:
+            b[k] = None
+    return b[k]
+
+
+def load_meta_cache():
+    try:
+        return json.loads(META_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def save_meta_cache(cache):
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = META_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cache, ensure_ascii=False))
+    tmp.replace(META_FILE)
+
+
+def rich_meta(cfg, state, t, cache):
+    """track_meta + everything Tidal knows that hints at genre/mood. tidalapi has no
+    genre field, so the signal is: artist bio, album review, similar artists, year,
+    BPM, version tags. Every lookup is best-effort."""
+    m = track_meta(t)
+    if not cfg.get("enrich", True):
+        return m
+    g = lambda o, a: getattr(o, a, None)
+    alb, art = g(t, "album"), g(t, "artist")
+    m["year"] = g(alb, "year") or None
+    m["version"] = g(t, "version") or None
+    m["explicit"] = bool(g(t, "explicit"))
+    m["bpm"] = g(t, "bpm") or None
+    try:
+        m["all_artists"] = [a.name for a in (t.artists or [])] if len(t.artists or []) > 1 else None
+    except Exception:
+        pass
+    if art is not None and g(art, "id"):
+        bio = _cached(cache, "bio", art.id, lambda: clean_text(art.get_bio(), 400))
+        sim = _cached(cache, "similar", art.id,
+                      lambda: [a.name for a in art.get_similar()][:6])
+        m["artist_bio"], m["similar_artists"] = bio or None, sim or None
+    if alb is not None and g(alb, "id"):
+        rev = _cached(cache, "review", alb.id, lambda: clean_text(alb.review(), 300))
+        m["album_review"] = rev or None
+    if cfg.get("artist_hints", True):
+        prof = state["artist_profile"].get(m["artist"].lower())
+        if prof:
+            m["prior_filing"] = prof
+    return m
+
+
+def record_filing(state, meta, cls, cfg, tax):
+    """Remember the normalised decision (audit trail + per-artist consistency hint)."""
+    g, sub, acts = normalize_cls(cfg, cls, tax)
+    if not g or g.lower() in UNKNOWN_GENRES:
+        return
+    state["artist_profile"][meta["artist"].lower()] = {"genre": g, "sub": sub or None}
+    return {"genre": g, "sub": sub, "act": acts}
+
+
+def normalize_cls(cfg, cls, tax):
+    """Raw model output -> (genre, subgenre, activities) on canonical spellings.
+    Activities outside the closed vocabulary are dropped; sub==genre collapses."""
+    if not cls:
+        return "", "", []
+    g = canonical(cfg, "genre", cls.get("genre"), tax)
+    if g.lower() in UNKNOWN_GENRES:
+        return g, "", []
+    sub = canonical(cfg, "subgenre", cls.get("subgenre"), tax)
+    if sub.lower() in UNKNOWN_GENRES or canon_key(sub) == canon_key(g):
+        sub = ""
+    allowed = (tax or {}).get("activity") or {}
+    acts, seen = [], set()
+    for a in (cls.get("activities") or []):
+        a = canonical(cfg, "activity", a, tax)
+        k = canon_key(a)
+        if a and k not in seen and (not allowed or k in allowed):
+            seen.add(k)
+            acts.append(a)
+    return g, sub, acts[: cfg["max_activities"]]
+
+
+def targets_for(cfg, cls, tax=None):
     fb = cfg.get("fallback_playlist") or "Unsorted"
     if not cls:
         return [fb]
     names = []
-    g = (cls.get("genre") or "").strip()
-    s = (cls.get("subgenre") or "").strip()
+    g, s, acts = normalize_cls(cfg, cls, tax)
     if g.lower() in UNKNOWN_GENRES:
         return [fb]
+    cls = {"genre": g, "subgenre": s, "activities": acts}
+    g = (cls.get("genre") or "").strip()
+    s = (cls.get("subgenre") or "").strip()
     if g:
         names.append(cfg["naming"]["genre"].format(name=g))
     if s and s.lower() not in UNKNOWN_GENRES and s.lower() != g.lower():
@@ -450,19 +644,29 @@ def one_pass(cfg, session, state):
     if to_classify:
         log(f"classifying {len(to_classify)} new track(s)")
         existing_names = {pl.name for pl in get_user_playlists()} | set(state["playlists"])
+        tax = build_taxonomy(cfg, existing_names)
+        meta_cache = load_meta_cache()
         bs = cfg["batch_size"]
         for i in range(0, len(to_classify), bs):
             batch = to_classify[i:i + bs]
-            payload = [dict(index=j, **track_meta(t)) for j, t in enumerate(batch)]
+            payload = [dict(index=j, **rich_meta(cfg, state, t, meta_cache))
+                       for j, t in enumerate(batch)]
+            save_meta_cache(meta_cache)
             try:
-                results = gemini_classify(cfg, payload, existing_names)
+                results = gemini_classify(cfg, payload, tax)
             except Exception as e:
                 log("classify batch failed; resuming next pass:", e)
                 break
             for j, t in enumerate(batch):
-                names = targets_for(cfg, results.get(j))
+                names = targets_for(cfg, results.get(j), tax)
                 state["classified"][str(t.id)] = names
-                existing_names.update(names)
+                rec = record_filing(state, payload[j], results.get(j), cfg, tax)
+                if rec:
+                    state["track_class"][str(t.id)] = rec
+                for n in names:     # new names join the vocabulary for the rest of the pass
+                    parsed = parse_playlist_name(cfg, n)
+                    if parsed:
+                        tax[parsed[0]].setdefault(canon_key(parsed[1]), parsed[1])
             log(f"  classified {min(i + bs, len(to_classify))}/{len(to_classify)}")
             if i + bs < len(to_classify):
                 time.sleep(cfg["gemini_delay_seconds"])
@@ -546,13 +750,16 @@ def cmd_sample():
         log("Not logged in.")
         sys.exit(1)
     tracks = all_playlist_tracks(session, str(cfg["main_playlist_id"]))[:n]
-    payload = [dict(index=j, **track_meta(t)) for j, t in enumerate(tracks)]
-    existing = {pl.name for pl in user_playlists(session)}
-    results = gemini_classify(cfg, payload, existing)
+    state = load_state()
+    cache = load_meta_cache()
+    payload = [dict(index=j, **rich_meta(cfg, state, t, cache)) for j, t in enumerate(tracks)]
+    save_meta_cache(cache)
+    tax = build_taxonomy(cfg, {pl.name for pl in user_playlists(session)} | set(state["playlists"]))
+    results = gemini_classify(cfg, payload, tax)
     print(f"\nDRY RUN — {len(tracks)} tracks (no changes made):\n")
     for j, t in enumerate(tracks):
         m = track_meta(t)
-        names = targets_for(cfg, results.get(j))
+        names = targets_for(cfg, results.get(j), tax)
         print(f"  {m['artist']} — {t.name}")
         print(f"      -> {', '.join(names)}\n")
 
@@ -792,10 +999,48 @@ def cmd_links():
     print(f"\n{len(rows)} playlist(s)")
 
 
+def taxonomy_report(cfg, state):
+    """Pure: vocabulary in use (from managed playlist names) + hygiene problems:
+    names that differ only by case/punctuation, and subgenres identical to a genre."""
+    groups = {"genre": {}, "subgenre": {}, "activity": {}}
+    for n in state["playlists"]:
+        parsed = parse_playlist_name(cfg, n)
+        if parsed:
+            groups[parsed[0]].setdefault(canon_key(parsed[1]), []).append(parsed[1])
+    dupes = [v for g in groups.values() for v in g.values() if len(v) > 1]
+    overlap = sorted(groups["genre"][k][0] for k in groups["genre"] if k in groups["subgenre"])
+    off_vocab = sorted(v[0] for k, v in groups["activity"].items()
+                       if k not in {canon_key(a) for a in cfg["activities"]})
+    return {"counts": {k: len(v) for k, v in groups.items()},
+            "genres": sorted(x[0] for x in groups["genre"].values()),
+            "subgenres": sorted(x[0] for x in groups["subgenre"].values()),
+            "activities": sorted(x[0] for x in groups["activity"].values()),
+            "near_duplicates": dupes, "genre_and_subgenre": overlap,
+            "activities_outside_vocab": off_vocab,
+            "artists_profiled": len(state["artist_profile"])}
+
+
+def cmd_taxonomy():
+    """Offline: show the genre/subgenre/activity vocabulary and naming problems."""
+    cfg = load_config()
+    if not STATE_FILE.exists():
+        print(f"No state yet at {STATE_FILE}.")
+        return
+    rep = taxonomy_report(cfg, load_state())
+    if "--json" in sys.argv[2:]:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return
+    print("counts:", rep["counts"], "| artists profiled:", rep["artists_profiled"])
+    for k in ("genres", "subgenres", "activities"):
+        print(f"{k}: {', '.join(rep[k]) or '-'}")
+    for k in ("near_duplicates", "genre_and_subgenre", "activities_outside_vocab"):
+        print(f"{k}: {rep[k] or 'none'}")
+
+
 COMMANDS = {
     "login": cmd_login, "list-playlists": cmd_list_playlists, "sample": cmd_sample,
     "dedupe": cmd_dedupe, "run": cmd_run, "selftest": cmd_selftest, "once": cmd_once,
-    "status": cmd_status, "config": cmd_config, "links": cmd_links,
+    "status": cmd_status, "config": cmd_config, "links": cmd_links, "taxonomy": cmd_taxonomy,
 }
 
 if __name__ == "__main__":
