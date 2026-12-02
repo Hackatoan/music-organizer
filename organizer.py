@@ -13,6 +13,7 @@ Subcommands:
     python organizer.py once            # single pass, then exit (handy for testing)
     python organizer.py status [--json] # offline summary of saved state (no Tidal/Gemini calls)
     python organizer.py config [--json] # offline: effective config (file + defaults), example names
+    python organizer.py links [filter] [--json]  # offline: managed playlists + Tidal URLs
 """
 import json
 import os
@@ -758,10 +759,43 @@ def cmd_config():
     print(f"Tidal session:   {'present' if info['tidal_session_present'] else 'missing — run login'}")
 
 
+TIDAL_PLAYLIST_URL = "https://tidal.com/browse/playlist/{id}"
+
+
+def links_report(state, needle=""):
+    """Pure list of organizer-managed playlists (name -> id from state.json) with
+    their Tidal web URLs, optionally filtered by a case-insensitive substring."""
+    needle = needle.lower()
+    return [{"name": name, "id": str(pid), "url": TIDAL_PLAYLIST_URL.format(id=pid)}
+            for name, pid in sorted(state["playlists"].items(), key=lambda kv: kv[0].lower())
+            if needle in name.lower()]
+
+
+def cmd_links():
+    """Offline: list the playlists the organizer manages with clickable Tidal links.
+    Makes no Tidal or Gemini calls and needs no login.
+    Usage: links [filter] [--json]   e.g. links rock"""
+    args = [a for a in sys.argv[2:] if a != "--json"]
+    if not STATE_FILE.exists():
+        print(f"No state yet at {STATE_FILE} — run 'once' or 'run' first.")
+        return
+    rows = links_report(load_state(), " ".join(args))
+    if "--json" in sys.argv[2:]:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return
+    if not rows:
+        print("No managed playlists" + (f" matching {' '.join(args)!r}." if args else " yet."))
+        return
+    width = max(len(r["name"]) for r in rows)
+    for r in rows:
+        print(f"  {r['name']:<{width}}  {r['url']}")
+    print(f"\n{len(rows)} playlist(s)")
+
+
 COMMANDS = {
     "login": cmd_login, "list-playlists": cmd_list_playlists, "sample": cmd_sample,
     "dedupe": cmd_dedupe, "run": cmd_run, "selftest": cmd_selftest, "once": cmd_once,
-    "status": cmd_status, "config": cmd_config,
+    "status": cmd_status, "config": cmd_config, "links": cmd_links,
 }
 
 if __name__ == "__main__":
