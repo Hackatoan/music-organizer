@@ -85,6 +85,10 @@ def load_config():
     cfg["naming"].setdefault("genre", "Genre · {name}")
     cfg["naming"].setdefault("subgenre", "Sub · {name}")
     cfg["naming"].setdefault("activity", "Activity · {name}")
+    cfg["naming"].setdefault("vibe", "Vibe · {name}")
+    cfg.setdefault("audio", True)               # listen to a clip of each track (ffmpeg) for vibe/activity
+    cfg.setdefault("audio_per_pass", 40)        # tracks analysed per pass (each ~3-6 s)
+    cfg.setdefault("gemini_fallback_models", [])  # tried when the main model is quota-limited
     # Validate that naming templates only contain the {name} placeholder to prevent
     # format string errors if config is misconfigured or maliciously crafted.
     for key, template in cfg["naming"].items():
@@ -107,6 +111,8 @@ def load_state():
     s.setdefault("initialized", False)
     s.setdefault("artist_profile", {})  # artist(lower) -> {genre, sub} last filing, for consistency hints
     s.setdefault("track_class", {})     # track_id -> {genre, sub, act} (audit trail of what was decided)
+    s.setdefault("audio", {})           # track_id -> measured features (loudness/brightness/bass/onsets/bpm)
+    s.setdefault("audio_filed", [])     # track ids whose vibe/activity playlists were written
     s.setdefault("hires_done", [])   # track ids already mirrored into the hi-res playlist
     s["_processed_set"] = set(s["processed"])
     return s
@@ -335,7 +341,7 @@ def _name_parts(cfg, kind):
 
 def parse_playlist_name(cfg, name):
     """'Sub · Trip Hop' -> ('subgenre', 'Trip Hop'); None for names we don't manage."""
-    for kind in ("genre", "subgenre", "activity"):
+    for kind in ("genre", "subgenre", "activity", "vibe"):
         pre, suf = _name_parts(cfg, kind)
         if name.startswith(pre) and name.endswith(suf) and len(name) > len(pre) + len(suf):
             return kind, name[len(pre):len(name) - len(suf)]
@@ -344,7 +350,7 @@ def parse_playlist_name(cfg, name):
 
 def build_taxonomy(cfg, names):
     """Group existing playlist names into the vocabulary the classifier must reuse."""
-    tax = {"genre": {}, "subgenre": {}, "activity": {}}
+    tax = {"genre": {}, "subgenre": {}, "activity": {}, "vibe": {}}
     for n in names:
         parsed = parse_playlist_name(cfg, n)
         if parsed:
@@ -375,8 +381,7 @@ def canonical(cfg, kind, name, tax):
 def gemini_classify(cfg, tracks, tax):
     """tracks: list of dicts {index, artist, title, album, ...rich Tidal metadata}.
     tax: build_taxonomy() result. Returns {index: {genre, subgenre, activities}}."""
-    model = cfg["gemini_model"]
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    models = [cfg["gemini_model"]] + list(cfg.get("gemini_fallback_models") or [])
     instr = CLASSIFY_INSTRUCTIONS.format(maxact=cfg["max_activities"])
     # JSON-encode track metadata to prevent prompt injection via malicious track titles/artists
     lines = [f'{t["index"]}. ' + json.dumps({k: v for k, v in t.items()
@@ -416,7 +421,11 @@ def gemini_classify(cfg, tracks, tax):
         headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY},
         method="POST",
     )
-    for attempt in range(4):
+    for attempt in range(4 * len(models)):
+        model = models[min(attempt // 4, len(models) - 1)]
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            data=req.data, headers=dict(req.header_items()), method="POST")
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 data = json.loads(r.read())
@@ -424,7 +433,7 @@ def gemini_classify(cfg, tracks, tax):
             arr = json.loads(text)
             return {int(o["index"]): o for o in arr}
         except urllib.error.HTTPError as e:
-            wait = 45 if e.code == 429 else 2 ** attempt   # respect rate limit
+            wait = (45 if len(models) == 1 else 5) if e.code == 429 else 2 ** (attempt % 4)   # respect rate limit; hop to fallback model sooner
             log(f"gemini HTTP {e.code}; retry in {wait}s")
             time.sleep(wait)
         except (urllib.error.URLError, KeyError, json.JSONDecodeError) as e:
@@ -604,6 +613,60 @@ def sync_hires(cfg, session, state, tracks, get_user_playlists):
     log(f"hi-res: +{n} -> {name} ({len(todo)} new hi-res track(s) seen)")
 
 
+def audio_targets(cfg, vibes, acts):
+    names = [cfg["naming"]["vibe"].format(name=v) for v in vibes]
+    names += [cfg["naming"]["activity"].format(name=a) for a in acts[: cfg["max_activities"]]]
+    return names
+
+
+def sync_audio(cfg, session, state, tracks, get_user_playlists):
+    """Analyse up to audio_per_pass unheard tracks, then file every analysed-but-unfiled track
+    into Vibe · / Activity · playlists using library-relative percentiles."""
+    if not cfg.get("audio", True):
+        return
+    import audio
+    todo = [t for t in tracks if str(t.id) not in state["audio"]][: cfg["audio_per_pass"]]
+    for t in todo:
+        try:
+            url = t.get_url()
+            state["audio"][str(t.id)] = audio.features(audio.decode(url))
+        except Exception as e:
+            log(f"  audio skip {t.id} ({type(e).__name__}: {str(e)[:60]})")
+            state["audio"][str(t.id)] = None      # don't retry unplayable tracks forever
+        time.sleep(0.3)
+    if todo:
+        save_state(state)
+        log(f"audio: analysed {len(todo)} track(s); {sum(1 for v in state['audio'].values() if v)} total")
+    pop = [f for f in state["audio"].values() if f]
+    if len(pop) < audio.MIN_POP:
+        return
+    filed = set(state["audio_filed"])
+    ids = {str(t.id) for t in tracks}
+    pending = [tid for tid, f in state["audio"].items() if f and tid not in filed and tid in ids]
+    if not pending:
+        return
+    name_tids = {}
+    for tid in pending:
+        vibes, acts = audio.moods(state["audio"][tid], pop)
+        for n in audio_targets(cfg, vibes, acts):
+            name_tids.setdefault(n, []).append(tid)
+    pl_index = {pl.name: pl.id for pl in get_user_playlists()}
+    failed = set()
+    for name, tids in sorted(name_tids.items()):
+        try:
+            is_new = name not in state["playlists"] and name not in pl_index
+            plid = ensure_playlist(session, state, name, pl_index)
+            n = bulk_add(session, plid, tids, cfg, known_empty=is_new)
+            save_state(state)
+            if n:
+                log(f"  +{n} -> {name}")
+        except Exception as e:
+            log(f"  playlist '{name}' failed: {e}")
+            failed.update(tids)
+    state["audio_filed"] = sorted(filed | (set(pending) - failed))
+    save_state(state)
+
+
 def one_pass(cfg, session, state):
     pid = str(cfg["main_playlist_id"]).strip()
     if not pid:
@@ -636,6 +699,12 @@ def one_pass(cfg, session, state):
 
     # ---- Hi-res mirror (independent of classification) ----
     sync_hires(cfg, session, state, tracks, get_user_playlists)
+
+    # ---- Audio: listen + file vibe/activity (independent of Gemini) ----
+    try:
+        sync_audio(cfg, session, state, tracks, get_user_playlists)
+    except Exception as e:
+        log(f"audio phase failed, retrying next pass: {e}")
 
     # ---- Phase 1: classify new tracks (cached + throttled) ----
     to_classify = [t for t in tracks
@@ -1002,7 +1071,7 @@ def cmd_links():
 def taxonomy_report(cfg, state):
     """Pure: vocabulary in use (from managed playlist names) + hygiene problems:
     names that differ only by case/punctuation, and subgenres identical to a genre."""
-    groups = {"genre": {}, "subgenre": {}, "activity": {}}
+    groups = {"genre": {}, "subgenre": {}, "activity": {}, "vibe": {}}
     for n in state["playlists"]:
         parsed = parse_playlist_name(cfg, n)
         if parsed:

@@ -7,8 +7,9 @@ RUN groupadd -g 1000 appuser \
     && useradd -u 1000 -g appuser -M -s /usr/sbin/nologin appuser
 
 COPY requirements.txt .
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir -r requirements.txt
-COPY organizer.py config.yaml ./
+COPY organizer.py audio.py config.yaml ./
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

@@ -1,3 +1,4 @@
 tidalapi==0.8.11
 requests>=2.31
 PyYAML==6.0.2
+numpy>=2.0
