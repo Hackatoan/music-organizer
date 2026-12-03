@@ -22,6 +22,8 @@ Point it at a source Tidal playlist and it classifies each track with an LLM, th
 - Offline `artists` command: genre / subgenre each artist was filed under, optional name filter (`artists radiohead`, `--json`)
 - Offline `taxonomy` command: vocabulary in use plus near-duplicate / overlapping names (`taxonomy --json`)
 
+- **Listens to the music:** ffmpeg decodes a ~25 s clip per track; loudness, brightness, bass, onset density and tempo are measured (`audio.py`) and turned into library-relative `Vibe · X` and `Activity · X` playlists. Needs no LLM, so it still works when Gemini quota is out. Config: `audio`, `audio_per_pass`, `gemini_fallback_models`
+
 ## Tech Stack
 
 Python · tidalapi · Gemini · Docker
