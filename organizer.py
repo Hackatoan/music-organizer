@@ -1037,10 +1037,48 @@ def cmd_taxonomy():
         print(f"{k}: {rep[k] or 'none'}")
 
 
+def artists_report(state, needle=""):
+    """Pure: where each artist was last filed (state["artist_profile"]), optionally
+    filtered by a case-insensitive substring, plus how many artists per genre."""
+    needle = needle.lower()
+    rows = [{"artist": a, "genre": p.get("genre"), "sub": p.get("sub")}
+            for a, p in sorted(state["artist_profile"].items())
+            if needle in a]
+    per_genre = {}
+    for r in rows:
+        per_genre[r["genre"]] = per_genre.get(r["genre"], 0) + 1
+    return {"artists": rows,
+            "per_genre": sorted(per_genre.items(), key=lambda kv: (-kv[1], str(kv[0])))}
+
+
+def cmd_artists():
+    """Offline: which genre/subgenre each artist was filed under (the consistency
+    hint fed back to the LLM). Makes no Tidal or Gemini calls and needs no login.
+    Usage: artists [filter] [--json]   e.g. artists radiohead"""
+    args = [a for a in sys.argv[2:] if a != "--json"]
+    if not STATE_FILE.exists():
+        print(f"No state yet at {STATE_FILE} — run 'once' or 'run' first.")
+        return
+    rep = artists_report(load_state(), " ".join(args))
+    if "--json" in sys.argv[2:]:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return
+    rows = rep["artists"]
+    if not rows:
+        print("No profiled artists" + (f" matching {' '.join(args)!r}." if args else " yet."))
+        return
+    width = max(len(r["artist"]) for r in rows)
+    for r in rows:
+        print(f"  {r['artist']:<{width}}  {r['genre']}" + (f" / {r['sub']}" if r["sub"] else ""))
+    print(f"\n{len(rows)} artist(s) — per genre: "
+          + ", ".join(f"{g} {n}" for g, n in rep["per_genre"]))
+
+
 COMMANDS = {
     "login": cmd_login, "list-playlists": cmd_list_playlists, "sample": cmd_sample,
     "dedupe": cmd_dedupe, "run": cmd_run, "selftest": cmd_selftest, "once": cmd_once,
     "status": cmd_status, "config": cmd_config, "links": cmd_links, "taxonomy": cmd_taxonomy,
+    "artists": cmd_artists,
 }
 
 if __name__ == "__main__":

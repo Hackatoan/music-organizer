@@ -19,6 +19,7 @@ Point it at a source Tidal playlist and it classifies each track with an LLM, th
 - Offline `links` command: every organizer-managed playlist with its Tidal web link, optional name filter (`links rock`, `--json`)
 - **Evidence-based classification:** tidalapi has no genre field, so each track is sent to the LLM with Tidal's artist bio, album review, similar artists, year, BPM and version tags (cached in `data/meta_cache.json`), plus how that artist's other tracks were already filed (`artist_profile` in state)
 - **Stable names:** a canonical genre list + closed activity vocabulary (`genres`, `activities`, `aliases` in config), case/punctuation-insensitive reuse of existing playlists (no `Hip-Hop` vs `Hip Hop` duplicates), sub==genre collapsed
+- Offline `artists` command: genre / subgenre each artist was filed under, optional name filter (`artists radiohead`, `--json`)
 - Offline `taxonomy` command: vocabulary in use plus near-duplicate / overlapping names (`taxonomy --json`)
 
 ## Tech Stack
@@ -38,6 +39,8 @@ python3 organizer.py status          # or: status --json
 python3 organizer.py config          # or: config --json
 # managed playlists with Tidal links, optionally filtered (no network, no login)
 python3 organizer.py links rock      # or: links --json
+# where each artist was filed (no network, no login)
+python3 organizer.py artists nas     # or: artists --json
 # in the container:
 docker compose run --rm music-organizer python organizer.py status
 ```

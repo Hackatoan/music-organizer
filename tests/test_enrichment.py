@@ -69,6 +69,15 @@ class Rich(unittest.TestCase):
         r = o.taxonomy_report(c, st)
         self.assertEqual(len(r["near_duplicates"]), 1); self.assertEqual(r["genre_and_subgenre"], ["Jazz"])
         self.assertEqual(r["activities_outside_vocab"], ["Napping"])
+    def test_artists_report_filter_and_counts(self):
+        st = {"artist_profile": {"nas": {"genre": "Hip Hop", "sub": "Boom Bap"},
+                                 "nas-ty": {"genre": "Hip Hop", "sub": None},
+                                 "radiohead": {"genre": "Rock", "sub": "Art Rock"}}}
+        r = o.artists_report(st)
+        self.assertEqual([x["artist"] for x in r["artists"]], ["nas", "nas-ty", "radiohead"])
+        self.assertEqual(r["per_genre"], [("Hip Hop", 2), ("Rock", 1)])
+        self.assertEqual([x["artist"] for x in o.artists_report(st, "RADIO")["artists"]], ["radiohead"])
+        self.assertEqual(o.artists_report(st, "zzz"), {"artists": [], "per_genre": []})
 
 if __name__ == "__main__":
     unittest.main()
